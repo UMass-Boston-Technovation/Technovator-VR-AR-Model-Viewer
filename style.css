@@ -134,3 +134,8 @@ input, select { border: 1px solid #333; background: #222; color: #eee; padding: 
 #toggle-ui-btn:active { background: rgba(99,102,241,0.5); }
 
 .ui-collapsed { display: none !important; }
+
+/* Root of the WebXR DOM overlay: covers the screen but only its controls take taps,
+   so taps elsewhere reach the AR scene. */
+#xr-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 9999; }
+#xr-overlay > :not(.placement-guide) { pointer-events: auto; }

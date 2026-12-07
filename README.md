@@ -3,13 +3,19 @@
 This small project shows how to use Babylon.js to view GLB models and enter AR/VR (WebXR) from a browser.
 
 Files
-- `index.html` — the viewer page. Update `MODEL_FILE` inside the script if your file name differs.
-- `3D_Models/` — place your `.glb` files here (e.g. `Maxwell.glb`).
+- `index.html` / `app.js` — the viewer. Users log in, upload models (`.glb` recommended; `.gltf` with embedded data and `.obj` also load) and view them in the browser, in VR, or in AR (camera passthrough on phones and headsets).
+- `register.html`, `reset-password.html`, `settings.html` — account pages.
+- `supabase/functions/delete-account/` — Edge Function that deletes a user's models and login.
+
+Supabase setup
+- Models live in the `models` storage bucket under `<user id>/<file name>`. The app loads them through signed URLs, so the bucket can (and should) be **private**. Users need storage policies that let them list, read, upload to and update files in their own folder.
+- Deploy the account deletion function with `supabase functions deploy delete-account`. Without it, Delete Account shows an error and deletes nothing.
+- Add `reset-password.html` on your site to Auth > URL Configuration > Redirect URLs so password reset links work.
 
 Quick notes
-- Many browsers require a secure context (HTTPS) or localhost for WebXR. Run a local HTTP server and open `http://localhost:8000`.
-- Some devices/browsers don't support AR; the page will enable the appropriate buttons when available.
-- If your folder name contains spaces, the browser may encode them; consider renaming `3D Models` to `3D_Models` and update `MODEL_PATH` in `index.html`.
+- WebXR needs a secure context (HTTPS) or localhost.
+- The VR / AR button only appears where the browser supports at least one of them.
+- Babylon.js and supabase-js are pinned to exact versions in the HTML files. Update the version numbers there on purpose rather than relying on "latest".
 
 Run locally (PowerShell)
 Using Python 3 (built-in):

@@ -5,11 +5,11 @@
   <title>Technovator AR/VR Model Viewer</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="data:," />
-  <script src="https://cdn.babylonjs.com/babylon.js" defer></script>
-  <script src="https://cdn.babylonjs.com/loaders/babylonjs.loaders.min.js" defer></script>
-  <script src="https://cdn.babylonjs.com/cannon.js" defer></script>
-  <script src="https://cdn.babylonjs.com/gui/babylon.gui.min.js" defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/babylonjs@9.38.1/babylon.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/babylonjs-loaders@9.38.1/babylonjs.loaders.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/cannon@0.6.2/build/cannon.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/babylonjs-gui@9.38.1/babylon.gui.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js" defer></script>
   <script src="app.js" defer></script>
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -23,6 +23,7 @@
       <div id="xr-wrapper" style="display:inline-block" title="Feature only available on WebXR devices (Mobile/VR)">
         <button id="enter-xr" class="btn" disabled style="pointer-events:none">Enter WebXR</button>
       </div>
+      <button id="xr-mode-btn" class="btn" style="display:none;" title="Switch between VR and AR">VR / AR</button>
       <select id="model-select" class="btn">
         <option disabled selected value="">SELECT A MODEL</option>
       </select>
@@ -51,6 +52,8 @@
     </div>
   </div>
 
+  <!-- Everything in #xr-overlay is shown on top of the camera view during phone AR (WebXR DOM overlay) -->
+  <div id="xr-overlay">
   <div class="xr-info" id="xr-info">
     <div id="xr-info-text">Tap to place model</div>
     <div id="ar-controls" style="display:none; margin-top:8px;">
@@ -82,6 +85,7 @@
     <div class="ar-instr-line">&#x1F91F; Pinch to scale</div>
     <div class="ar-instr-line">&#x1F501; Two-finger twist to rotate</div>
     <div class="ar-instr-line ar-instr-hint">Use buttons below for precise control</div>
+  </div>
   </div>
 
 
