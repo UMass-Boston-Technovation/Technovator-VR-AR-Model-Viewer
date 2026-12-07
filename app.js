@@ -23,15 +23,72 @@ function addClick(id, fn) {
   if (el) el.onclick = fn;
 }
 
-function showXRModeModal() {
+// Which immersive modes this browser can open, filled in once at startup
+const xrSupport = { "immersive-vr": false, "immersive-ar": false };
+const xrSupportReady = (async () => {
+  if (!navigator.xr) return;
+  for (const mode of Object.keys(xrSupport)) {
+    try { xrSupport[mode] = await navigator.xr.isSessionSupported(mode); } catch (e) { /* unsupported */ }
+  }
+})();
+
+function anyXRSupported() {
+  return xrSupport["immersive-vr"] || xrSupport["immersive-ar"];
+}
+
+async function showXRModeModal() {
+  await xrSupportReady;
+  if (!anyXRSupported()) {
+    alert("This browser can't open VR or AR. Open the site on a phone or headset to use them.");
+    return;
+  }
+  const choices = { "btn-choose-vr": "immersive-vr", "btn-choose-ar": "immersive-ar" };
+  Object.entries(choices).forEach(([id, mode]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.disabled = !xrSupport[mode];
+    el.title = xrSupport[mode] ? "" : "Not supported on this device";
+  });
   const modal = document.getElementById("xr-mode-modal");
   if (modal) modal.style.display = "flex";
+}
+
+// Taps on the AR overlay's buttons must not also count as a tap in the 3D scene
+// (which would place or move the model).
+document.querySelectorAll("#xr-overlay > :not(.placement-guide)").forEach(el => {
+  el.addEventListener("beforexrselect", e => e.preventDefault());
+});
+
+// Signed links work whether or not the models bucket is public, so the bucket can be private.
+async function getModelUrl(user, filename) {
+  const { data, error } = await supabaseClient.storage.from(BUCKET)
+    .createSignedUrl(`${user.id}/${filename}`, 60 * 60);
+  if (error || !data || !data.signedUrl) {
+    throw new Error(`Could not get a link to ${filename}` + (error ? `: ${error.message}` : ""));
+  }
+  return data.signedUrl;
+}
+
+// Loads a model file into the scene and returns one root node that holds all of it.
+// Files with several top-level meshes (common in .obj) get a shared "modelRoot" parent,
+// so moving, scaling and rotating affect the whole model.
+async function importModel(scene, url, filename) {
+  const ext = "." + filename.split(".").pop().toLowerCase();
+  const result = await BABYLON.SceneLoader.ImportMeshAsync("", url, "", scene, null, ext);
+  if (!result.meshes.length) throw new Error(`No meshes found in ${filename}`);
+  result.meshes.forEach(m => { m.isPickable = true; });
+  const tops = result.meshes.filter(m => !m.parent);
+  if (tops.length === 1) return tops[0];
+  const root = new BABYLON.Mesh("modelRoot", scene);
+  tops.forEach(m => { m.parent = root; });
+  return root;
 }
 
 function updateXRButton() {
   const btnXR = document.getElementById("enter-xr");
   if (!btnXR) return;
-  if (selectedSessionMode) {
+  // Entering XR needs both a mode and a loaded model
+  if (selectedSessionMode && currentScene && currentScene._modelRoot) {
     btnXR.disabled = false;
     btnXR.style.pointerEvents = "auto";
     if (selectedSessionMode === "immersive-vr") btnXR.innerText = "Enter VR";
@@ -39,7 +96,7 @@ function updateXRButton() {
   } else {
     btnXR.disabled = true;
     btnXR.style.pointerEvents = "none";
-    btnXR.innerText = "Enter WebXR";
+    btnXR.innerText = selectedSessionMode ? "Select a model" : "Enter WebXR";
   }
 }
 
@@ -57,6 +114,16 @@ addClick("btn-choose-ar", () => {
   updateXRButton();
 });
 
+addClick("xr-mode-btn", () => showXRModeModal());
+
+// Clicking outside the dialog closes it without changing the mode
+const xrModeModal = document.getElementById("xr-mode-modal");
+if (xrModeModal) {
+  xrModeModal.addEventListener("click", e => {
+    if (e.target === xrModeModal) xrModeModal.style.display = "none";
+  });
+}
+
 if (IS_HEADSET) {
   const vrChoice = document.getElementById("btn-choose-vr");
   const arChoice = document.getElementById("btn-choose-ar");
@@ -72,7 +139,8 @@ addClick("toggle-ui-btn", () => {
   if (btn) btn.textContent = isCollapsed ? "Hide UI" : "Show UI";
 });
 
-async function createScene(engine, canvas, modelUrl = null) {
+// model: { url, filename } or null for an empty scene
+async function createScene(engine, canvas, model = null) {
   const scene = new BABYLON.Scene(engine);
   scene.clearColor = new BABYLON.Color4(0, 0, 0, 0);
   scene._modelRoot = null;
@@ -84,14 +152,12 @@ async function createScene(engine, canvas, modelUrl = null) {
   camera.attachControl(canvas, true);
   new BABYLON.HemisphericLight("hemi", new BABYLON.Vector3(0, 1, 0), scene);
 
-  if (modelUrl) {
-    const result = await BABYLON.SceneLoader.ImportMeshAsync("", modelUrl, "", scene);
-    if (result.meshes.length > 0) {
-      result.meshes.forEach(m => { m.isPickable = true; });
-      // For GLB the __root__ TransformNode parents all meshes; use the first mesh's
-      // parent if it is itself a pickable AbstractMesh, otherwise use the first mesh.
-      const first = result.meshes[0];
-      scene._modelRoot = (first.parent instanceof BABYLON.AbstractMesh) ? first.parent : first;
+  if (model) {
+    try {
+      scene._modelRoot = await importModel(scene, model.url, model.filename);
+    } catch (e) {
+      scene.dispose();
+      throw e;
     }
   }
   return scene;
@@ -247,18 +313,19 @@ async function setupXR(scene) {
   }
 
   // Loads one of the user's models into this scene and removes the old one.
+  // The old model stays if loading fails (the error is thrown to the caller).
   async function replaceModel(filename) {
     const { data: { user } } = await supabaseClient.auth.getUser();
-    if (!user) return null;
-    const modelUrl = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${user.id}/${filename}`;
+    if (!user) throw new Error("You are signed out. Log in again to switch models.");
+    const url = await getModelUrl(user, filename);
     const oldRoot = getModelRoot();
-    const result = await BABYLON.SceneLoader.ImportMeshAsync("", modelUrl, "", scene);
-    if (!result.meshes.length) return null;
-    if (oldRoot) oldRoot.dispose(false, true);
-    result.meshes.forEach(m => { m.isPickable = true; });
-    const first = result.meshes[0];
-    scene._modelRoot = (first.parent instanceof BABYLON.AbstractMesh) ? first.parent : first;
-    return scene._modelRoot;
+    const newRoot = await importModel(scene, url, filename);
+    if (oldRoot && oldRoot !== newRoot) oldRoot.dispose(false, true);
+    scene._modelRoot = newRoot;
+    const selectEl = document.getElementById("model-select");
+    if (selectEl) selectEl.value = filename;
+    shownModel = filename;
+    return newRoot;
   }
 
   btnXR.onclick = async () => {
@@ -302,22 +369,23 @@ async function setupXR(scene) {
       }
 
       xr = await BABYLON.WebXRDefaultExperience.CreateAsync(scene, {
+        // The page has its own Enter button; Babylon's default one would start a session
+        // that skips this setup.
+        disableDefaultUI: true,
         disableTeleportation: !isVR,
-        optionalFeatures: isVR
-          ? ["local-floor", "bounded-floor", "hand-tracking"]
-          : ["hit-test", "bounded-floor"],
-        ...(isVR ? {} : { domOverlay: { root: document.body } }),
       });
 
+      // Features are enabled through the features manager so they are requested with the
+      // session. The last argument (required = false) lets the session start on devices
+      // that lack a feature.
       let latestHit = null;
-      let hasHitTest = false;
+      let hitTestFeature = null;
       if (!isVR && !isHeadsetAR) {
         try {
-          const hitTest = xr.baseExperience.featuresManager.enableFeature(
-            BABYLON.WebXRFeatureName.HIT_TEST, "latest"
+          hitTestFeature = xr.baseExperience.featuresManager.enableFeature(
+            BABYLON.WebXRFeatureName.HIT_TEST, "latest", undefined, true, false
           );
-          hasHitTest = true;
-          hitTest.onHitTestResultObservable.add(r => { latestHit = r.length ? r[0] : null; });
+          hitTestFeature.onHitTestResultObservable.add(r => { latestHit = r.length ? r[0] : null; });
         } catch (e) { console.warn("Hit-test unavailable:", e); }
 
         try {
@@ -325,9 +393,23 @@ async function setupXR(scene) {
             BABYLON.WebXRFeatureName.LIGHT_ESTIMATION, "latest", {
               createDirectionalLightSource: true,
               setSceneEnvironmentTexture: false,
-            }
+            }, true, false
           );
         } catch (e) { console.warn("Light estimation unavailable:", e); }
+
+        // Shows the HTML AR controls on top of the camera view
+        try {
+          xr.baseExperience.featuresManager.enableFeature(
+            BABYLON.WebXRFeatureName.DOM_OVERLAY, "latest", { element: "#xr-overlay" }, true, false
+          );
+        } catch (e) { console.warn("DOM overlay unavailable:", e); }
+      }
+
+      // Whether the running session granted a feature (assume yes on browsers that don't say)
+      function sessionHasFeature(name) {
+        const session = xr.baseExperience.sessionManager.session;
+        const granted = session && session.enabledFeatures;
+        return granted ? Array.from(granted).includes(name) : true;
       }
 
       if (usesHeadsetPanel) {
@@ -368,8 +450,10 @@ async function setupXR(scene) {
           let mesh = getModelRoot();
 
           if (!mesh) {
+            // Shouldn't happen (Enter stays disabled until a model loads), but never leave
+            // the user in a session with no way out.
             setInfoText("Select a model first");
-            if (xrInfo) xrInfo.classList.add("active");
+            xr.baseExperience.exitXRAsync().catch(() => {});
             return;
           }
 
@@ -459,13 +543,10 @@ async function setupXR(scene) {
                     if (physicsEnabled) setPhysics(false);
                     const pos = mesh.position.clone();
                     const newRoot = await replaceModel(next.value);
-                    if (newRoot) {
-                      mesh = newRoot;
-                      normalizeModelSize(mesh, modelSize);
-                      mesh.position = pos;
-                      attachGrabBehaviors(mesh);
-                      document.getElementById("model-select").value = next.value;
-                    }
+                    mesh = newRoot;
+                    normalizeModelSize(mesh, modelSize);
+                    mesh.position = pos;
+                    attachGrabBehaviors(mesh);
                   } catch (e) { console.error("Model switch failed:", e); }
                   if (label) label.text = "Next Model";
                   loading = false;
@@ -557,42 +638,29 @@ async function setupXR(scene) {
                   chip.className = "ar-model-chip" + (opt.value === selectEl.value ? " active" : "");
                   chip.textContent = opt.textContent;
                   chip.onclick = async () => {
+                    if (chip.disabled) return;
                     chip.disabled = true;
                     const origText = chip.textContent;
                     chip.textContent = "Loading…";
                     try {
-                      const { data: { user } } = await supabaseClient.auth.getUser();
-                      if (!user) return;
-                      const modelUrl = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${user.id}/${opt.value}`;
                       const savedPos = activeMesh ? activeMesh.position.clone() : null;
                       const savedRot = activeMesh && activeMesh.rotationQuaternion ? activeMesh.rotationQuaternion.clone() : null;
-                      scene.meshes
-                        .filter(m => m !== arReticle && m.getTotalVertices() > 0 && !m.name.startsWith("Background"))
-                        .forEach(m => m.dispose());
-                      scene._modelRoot = null;
-                      activeMesh = null;
-                      const result = await BABYLON.SceneLoader.ImportMeshAsync("", modelUrl, "", scene);
-                      if (result.meshes.length > 0) {
-                        result.meshes.forEach(m => { m.isPickable = true; });
-                        const first = result.meshes[0];
-                        const newRoot = (first.parent instanceof BABYLON.AbstractMesh) ? first.parent : first;
-                        scene._modelRoot = newRoot;
-                        normalizeModelSize(newRoot, 0.3);
-                        if (placed && savedPos) {
-                          newRoot.position.copyFrom(savedPos);
-                          if (savedRot) newRoot.rotationQuaternion = savedRot;
-                          const drag = new BABYLON.PointerDragBehavior({ dragPlaneNormal: new BABYLON.Vector3(0, 1, 0) });
-                          drag.useObjectOrientationForDragging = false;
-                          newRoot.addBehavior(drag);
-                        }
-                        activeMesh = newRoot;
-                        shadowGenerator.addShadowCaster(activeMesh, true);
-                      }
+                      const newRoot = await replaceModel(opt.value);
+                      normalizeModelSize(newRoot, 0.3);
+                      if (savedPos) newRoot.position.copyFrom(savedPos);
+                      if (savedRot) newRoot.rotationQuaternion = savedRot;
+                      activeMesh = newRoot;
+                      if (placed) addDragBehavior(newRoot);
+                      shadowGenerator.addShadowCaster(newRoot, true);
                       arModelListEl.querySelectorAll(".ar-model-chip").forEach(c => c.classList.remove("active"));
                       chip.classList.add("active");
-                    } catch(e) { console.error("AR model switch failed:", e); }
-                    chip.disabled = false;
-                    chip.textContent = origText;
+                    } catch (e) {
+                      console.error("AR model switch failed:", e);
+                      setInfoText("Couldn't load that model");
+                    } finally {
+                      chip.disabled = false;
+                      chip.textContent = origText;
+                    }
                   };
                   arModelListEl.appendChild(chip);
                 });
@@ -600,6 +668,10 @@ async function setupXR(scene) {
             }
 
             // Two-finger pinch to scale + twist to rotate (when placed)
+            // Pointer events made from XR touches carry their position in screenX/Y, not clientX/Y
+            const pointerXY = e => (e.pointerType === "xr"
+              ? { x: e.screenX, y: e.screenY }
+              : { x: e.clientX, y: e.clientY });
             const twistPointers = new Map();
             let lastTwistAngle = null;
             let lastPinchDist = null;
@@ -607,7 +679,7 @@ async function setupXR(scene) {
               const { type, event } = evt;
               const pid = event.pointerId;
               if (type === BABYLON.PointerEventTypes.POINTERDOWN) {
-                twistPointers.set(pid, { x: event.clientX, y: event.clientY });
+                twistPointers.set(pid, pointerXY(event));
                 if (twistPointers.size < 2) { lastTwistAngle = null; lastPinchDist = null; }
               } else if (type === BABYLON.PointerEventTypes.POINTERUP || type === BABYLON.PointerEventTypes.POINTEROUT) {
                 twistPointers.delete(pid);
@@ -615,7 +687,7 @@ async function setupXR(scene) {
                 lastPinchDist = null;
               } else if (type === BABYLON.PointerEventTypes.POINTERMOVE && twistPointers.size >= 2 && placed) {
                 if (!activeMesh) return;
-                twistPointers.set(pid, { x: event.clientX, y: event.clientY });
+                twistPointers.set(pid, pointerXY(event));
                 const [p1, p2] = [...twistPointers.values()];
                 const dx = p2.x - p1.x, dy = p2.y - p1.y;
                 const dist = Math.sqrt(dx * dx + dy * dy);
@@ -631,9 +703,18 @@ async function setupXR(scene) {
             });
 
             function setPlacementPhase(phase) {
+              const hasHitTest = hitTestFeature && sessionHasFeature("hit-test");
               if (phase === "scanning")  setInfoText(hasHitTest ? "Move camera to scan a flat surface" : "Tap to place in front of camera");
               else if (phase === "ready") setInfoText("Surface found — tap to place");
               else if (phase === "placed") setInfoText("Drag • Pinch to scale • Rotate buttons");
+            }
+
+            // One-finger drag along the floor plane
+            function addDragBehavior(m) {
+              m.behaviors.filter(b => b instanceof BABYLON.PointerDragBehavior).forEach(b => m.removeBehavior(b));
+              const drag = new BABYLON.PointerDragBehavior({ dragPlaneNormal: new BABYLON.Vector3(0, 1, 0) });
+              drag.useObjectOrientationForDragging = false;
+              m.addBehavior(drag);
             }
 
             function enterPlacementMode() {
@@ -686,10 +767,7 @@ async function setupXR(scene) {
               if (followObserver) { scene.onBeforeRenderObservable.remove(followObserver); followObserver = null; }
               arReticle.setEnabled(false);
 
-              activeMesh.behaviors.filter(b => b instanceof BABYLON.PointerDragBehavior).forEach(b => activeMesh.removeBehavior(b));
-              const drag = new BABYLON.PointerDragBehavior({ dragPlaneNormal: new BABYLON.Vector3(0, 1, 0) });
-              drag.useObjectOrientationForDragging = false;
-              activeMesh.addBehavior(drag);
+              addDragBehavior(activeMesh);
 
               if (placementGuide) placementGuide.classList.remove("active");
               if (arControlsEl) arControlsEl.style.display = "block";
@@ -792,6 +870,7 @@ async function checkUser() {
   const uploadBtn = document.getElementById("upload-model");
   const logoutBtn = document.getElementById("logout-btn");
   const settingsBtn = document.getElementById("settings-btn");
+  const modeBtn = document.getElementById("xr-mode-btn");
 
   if (user) {
     if (authBox) authBox.style.display = "none";
@@ -799,8 +878,10 @@ async function checkUser() {
     if (logoutBtn) logoutBtn.style.display = "inline-block";
     if (settingsBtn) settingsBtn.disabled = false;
 
-    // Show XR mode modal right after login if not selected yet
-    if (!selectedSessionMode && ("xr" in navigator)) {
+    // Offer VR/AR only where this browser can open at least one of them
+    await xrSupportReady;
+    if (modeBtn) modeBtn.style.display = anyXRSupported() ? "inline-block" : "none";
+    if (!selectedSessionMode && anyXRSupported() && document.getElementById("xr-mode-modal")) {
       showXRModeModal();
     }
 
@@ -810,6 +891,7 @@ async function checkUser() {
     if (uploadBtn) uploadBtn.disabled = true;
     if (logoutBtn) logoutBtn.style.display = "none";
     if (settingsBtn) settingsBtn.disabled = true;
+    if (modeBtn) modeBtn.style.display = "none";
 
     selectedSessionMode = null;
     updateXRButton();
@@ -872,27 +954,26 @@ addClick("resetPwdBtn", async () => {
 });
 
 // DELETE ACCOUNT (from Settings page)
+// Deleting the login itself needs admin rights, so the "delete-account" Edge Function
+// (supabase/functions/delete-account) removes the user's models and then the user.
 addClick("deleteAcctBtn", async () => {
   if (!confirm("Are you sure you want to delete your account? This will delete all your uploaded models and cannot be undone.")) return;
 
   const { data: { user } } = await supabaseClient.auth.getUser();
-  if (!user) return;
-
-  // 1. Delete user's uploaded models from storage
-  const path = `${user.id}`;
-  const { data: list } = await supabaseClient.storage.from(BUCKET).list(path);
-  if (list && list.length > 0) {
-    const filesToRemove = list.map(x => `${path}/${x.name}`);
-    const { error } = await supabaseClient.storage.from(BUCKET).remove(filesToRemove);
-    if (error) {
-      alert("Error deleting models: " + error.message);
-      return;
-    }
+  if (!user) {
+    alert("You must be logged in to perform this action.");
+    window.location.href = "index.html";
+    return;
   }
 
-  // 2. Sign out. A full user deletion from `auth.users` requires a backend function (e.g., RPC) with admin rights.
+  const { error } = await supabaseClient.functions.invoke("delete-account", { method: "POST" });
+  if (error) {
+    alert("Your account could not be deleted: " + (error.message || error) + "\nNothing was signed out. Please try again later.");
+    return;
+  }
+
   await supabaseClient.auth.signOut();
-  alert("All account data has been deleted and you have been logged out.");
+  alert("Your account and all your models have been deleted.");
   window.location.href = "index.html";
 });
 
@@ -927,68 +1008,118 @@ addClick("logout-btn", async () => {
   await supabaseClient.auth.signOut();
   document.getElementById("model-select").innerHTML = '<option disabled selected value="">SELECT A MODEL</option>';
   // Clear the current model from the viewer
-  if (currentScene) currentScene.dispose();
-  currentScene = await createScene(engine, canvas);
-  await setupXR(currentScene);
-  setupViewerControls(currentScene);
-  engine.stopRenderLoop();
-  engine.runRenderLoop(() => currentScene.render());
+  shownModel = "";
+  await showScene(await createScene(engine, canvas));
   await checkUser();
 });
 
-// LOAD USER'S MODELS (WORKS)
+const MODEL_EXTENSIONS = /\.(glb|gltf|obj)$/i;
+
+// All file names in the user's folder (the storage API returns at most `limit` per call)
+async function listUserFiles(user) {
+  const names = [];
+  const limit = 100;
+  for (let offset = 0; ; offset += limit) {
+    const { data, error } = await supabaseClient.storage.from(BUCKET)
+      .list(`${user.id}`, { limit, offset, sortBy: { column: "name", order: "asc" } });
+    if (error) throw error;
+    data.forEach(item => names.push(item.name));
+    if (data.length < limit) return names;
+  }
+}
+
+// LOAD USER'S MODELS
 async function loadModelList(user) {
   const select = document.getElementById("model-select");
   if (!select) return;
 
-  const path = `${user.id}`;
-  const { data, error } = await supabaseClient.storage.from(BUCKET).list(path, { limit: 100 });
+  const current = select.value;
+  let names;
+  try {
+    names = await listUserFiles(user);
+  } catch (error) {
+    return console.error(error);
+  }
   select.innerHTML = '<option disabled selected value="">SELECT A MODEL</option>';
-  if (error) return console.error(error);
-
-  data.forEach(item => {
-    if (!item.name.match(/\.(glb|gltf|obj|fbx)$/i)) return;
+  names.forEach(name => {
+    if (!MODEL_EXTENSIONS.test(name)) return;
     const opt = document.createElement("option");
-    opt.value = item.name;
-    opt.textContent = item.name.replace(/\.[^/.]$/, "");
+    opt.value = name;
+    opt.textContent = name.replace(/\.[^/.]+$/, "");
     select.appendChild(opt);
   });
+  if (current && names.includes(current)) select.value = current;
 }
 
-// UPLOAD MODEL (WORKS)
+// Storage keys and URLs break on characters like # ? % and some unicode
+function safeFileName(name) {
+  return name.replace(/[^A-Za-z0-9._\- ()]/g, "_");
+}
+
+// UPLOAD MODEL
 addClick("upload-model", async () => {
   const { data: { user } } = await supabaseClient.auth.getUser();
   if (!user) return alert("Please login first.");
 
   const input = document.createElement("input");
   input.type = "file";
-  input.accept = ".glb,.gltf,.obj,.fbx";
+  // .fbx isn't supported by Babylon.js. A .gltf must have its textures and buffers
+  // embedded, because only one file is uploaded; .glb always works.
+  input.accept = ".glb,.gltf,.obj";
   input.onchange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    if (!MODEL_EXTENSIONS.test(file.name)) {
+      return alert("Please choose a .glb, .gltf or .obj file. (.glb works best.)");
+    }
 
-    const path = `${user.id}/${file.name}`;
-    const { error } = await supabaseClient.storage.from(BUCKET).upload(path, file, { upsert: true });
+    const name = safeFileName(file.name);
+    const exists = Array.from(document.getElementById("model-select")?.options || []).some(o => o.value === name);
+    if (exists && !confirm(`You already have a model named ${name}. Replace it?`)) return;
+
+    const path = `${user.id}/${name}`;
+    const { error } = await supabaseClient.storage.from(BUCKET).upload(path, file, { upsert: exists });
     if (error) return alert("Upload failed: " + error.message);
-    alert(`Uploaded ${file.name}`);
+    alert(`Uploaded ${name}`);
     await loadModelList(user);
   };
   input.click();
 });
 
-// SELECT MODEL TO LOAD (WORKS)
+// Makes `scene` the one being shown, then disposes the previous scene
+async function showScene(scene) {
+  const old = currentScene;
+  engine.stopRenderLoop();
+  currentScene = scene;
+  await setupXR(scene);
+  setupViewerControls(scene);
+  engine.runRenderLoop(() => currentScene.render());
+  if (old && old !== scene) old.dispose();
+  updateXRButton();
+}
+
+// SELECT MODEL TO LOAD
+// The new model loads into a new scene first; the old one stays on screen until it's ready,
+// and stays if loading fails.
 const modelSelect = document.getElementById("model-select");
+let shownModel = "";
 if (modelSelect) {
   modelSelect.onchange = async (e) => {
-  const filename = e.target.value;
-  const { data: { user } } = await supabaseClient.auth.getUser();
-  const modelUrl = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${user.id}/${filename}`;
-  if (currentScene) currentScene.dispose();
-  currentScene = await createScene(engine, canvas, modelUrl);
-  await setupXR(currentScene);
-  setupViewerControls(currentScene);
-  engine.stopRenderLoop();
-  engine.runRenderLoop(() => currentScene.render());
+    const filename = e.target.value;
+    modelSelect.disabled = true;
+    try {
+      const { data: { user } } = await supabaseClient.auth.getUser();
+      if (!user) throw new Error("you are signed out. Please log in again");
+      const url = await getModelUrl(user, filename);
+      await showScene(await createScene(engine, canvas, { url, filename }));
+      shownModel = filename;
+    } catch (err) {
+      console.error("Model load failed:", err);
+      alert(`Couldn't load ${filename}: ${err.message || err}`);
+      modelSelect.value = shownModel;
+    } finally {
+      modelSelect.disabled = false;
+    }
   };
 }
 
@@ -1044,10 +1175,7 @@ function setupViewerControls(scene) {
 (async function main() {
   if (canvas) {
     engine = new BABYLON.Engine(canvas, true, { xrCompatible: true });
-    currentScene = await createScene(engine, canvas);
-    await setupXR(currentScene);
-    setupViewerControls(currentScene);
-    engine.runRenderLoop(() => currentScene.render());
+    await showScene(await createScene(engine, canvas));
     window.addEventListener("resize", () => engine.resize());
   }
 
